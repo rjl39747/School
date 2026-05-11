@@ -1,0 +1,454 @@
+```
+import csv
+import html
+import re
+import time
+from pathlib import Path
+
+import requests
+
+
+CURRENT_DECK_FILE = "Current_Deck_list.csv"
+OUTPUT_FILE = "jisho_candidates_DEDUPED.csv"
+PROGRESS_FILE = "jisho_scrape_progress.txt"
+
+# Change this when you want to begin from a later tag.
+# Examples:
+# START_AT_QUERY = "#common"
+# START_AT_QUERY = "#jlpt-n5"
+# START_AT_QUERY = "#jlpt-n4"
+START_AT_QUERY = "#jlpt-n5"
+
+# If True, then when scraping a later tag, skip entries that also have earlier tags.
+# Example: while scraping #jlpt-n5, skip entries also tagged common word.
+SKIP_PREVIOUS_TAGS = True
+
+SEARCH_QUERIES = [
+    "#common",
+    "#jlpt-n5",
+    "#jlpt-n4",
+    "#jlpt-n3",
+    "#jlpt-n2",
+    "#jlpt-n1",
+    "#wanikani",
+]
+
+
+QUERY_TAGS = {
+    "#common": {"common word"},
+    "#jlpt-n5": {"JLPT N5"},
+    "#jlpt-n4": {"JLPT N4"},
+    "#jlpt-n3": {"JLPT N3"},
+    "#jlpt-n2": {"JLPT N2"},
+    "#jlpt-n1": {"JLPT N1"},
+    "#wanikani": {f"WaniKani level {i}" for i in range(1, 61)},
+}
+
+
+VALID_TAGS = set([
+    "JLPT N1",
+    "JLPT N2",
+    "Jōyō kanji",
+    "bio",
+    "JLPT N3",
+    "JLPT N4",
+    "JLPT N5",
+    "bot",
+    "common word",
+] + [f"WaniKani level {i}" for i in range(1, 61)])
+
+
+HEADERS = [
+    "Vocabulary Kanji",
+    "Vocabulary Furigana",
+    "Vocabulary Kana",
+    "Vocabulary English",
+    "Vocabulary Audio",
+    "Expression",
+    "Sentence Kana",
+    "Sentence English",
+    "Vocabulary-Pos",
+    "Notes",
+]
+
+
+CURRENT_DECK_WORD_COLUMN = "CURRENT_DECK_WORD_COLUMN"
+CURRENT_DECK_READING_COLUMN = "CURRENT_DECK_READING_COLUMN"
+
+
+def clean_text(text):
+    if text is None:
+        return ""
+
+    text = str(text)
+    text = html.unescape(text)
+    text = text.replace("\ufeff", "")
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("\xa0", " ")
+
+    # For messy readings like "さいぼう /", keep first reading.
+    text = text.split("/")[0]
+
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip()
+
+    return text
+
+
+def split_bracketed_reading(text):
+    text = clean_text(text)
+
+    match = re.match(r"^(.+?)\[(.+?)\]$", text)
+    if match:
+        return clean_text(match.group(1)), clean_text(match.group(2))
+
+    return text, ""
+
+
+def make_dupe_keys(word, reading):
+    word = clean_text(word)
+    reading = clean_text(reading)
+
+    bracket_word, bracket_reading = split_bracketed_reading(word)
+
+    if bracket_reading:
+        word = bracket_word
+        if not reading:
+            reading = bracket_reading
+
+    keys = set()
+
+    if word and reading:
+        keys.add((word, reading))
+
+    if word:
+        keys.add((word, ""))
+        keys.add((word, word))
+
+    if reading:
+        keys.add((reading, ""))
+        keys.add((reading, reading))
+
+    return keys
+
+
+def load_existing_deck_keys(filename=CURRENT_DECK_FILE):
+    existing_keys = set()
+
+    try:
+        with open(filename, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+
+            print("Current deck headers:")
+            print(reader.fieldnames)
+
+            for row in reader:
+                word = row.get(CURRENT_DECK_WORD_COLUMN, "")
+                reading = row.get(CURRENT_DECK_READING_COLUMN, "")
+
+                existing_keys.update(make_dupe_keys(word, reading))
+
+    except FileNotFoundError:
+        print(f"WARNING: Could not find {filename}.")
+        print("Continuing without current-deck dedupe.")
+
+    print(f"Loaded {len(existing_keys)} existing deck keys for dedupe.")
+    return existing_keys
+
+
+def load_output_keys(filename=OUTPUT_FILE):
+    output_keys = set()
+
+    try:
+        with open(filename, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+
+            for row in reader:
+                word = row.get("Vocabulary Kanji", "")
+                reading = row.get("Vocabulary Kana", "")
+                output_keys.update(make_dupe_keys(word, reading))
+
+    except FileNotFoundError:
+        pass
+
+    print(f"Loaded {len(output_keys)} already-written output keys for resume dedupe.")
+    return output_keys
+
+
+def save_progress(query, next_page):
+    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        f.write(f"{query}\t{next_page}\n")
+
+
+def load_progress():
+    try:
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+            line = f.read().strip()
+
+        if not line or line == "DONE\t1":
+            return START_AT_QUERY, 1
+
+        query, page_text = line.split("\t")
+        return query, int(page_text)
+
+    except FileNotFoundError:
+        return START_AT_QUERY, 1
+
+
+def normalize_jisho_tag(tag):
+    tag = clean_text(tag).lower()
+
+    if tag == "common":
+        return "common word"
+
+    if tag.startswith("jlpt-"):
+        return tag.replace("jlpt-", "JLPT ").upper()
+
+    match = re.match(r"wanikani\s*(?:level\s*)?(\d+)", tag)
+    if match:
+        return f"WaniKani level {match.group(1)}"
+
+    return tag
+
+
+def get_tags(entry):
+    tags = set()
+
+    if entry.get("is_common"):
+        tags.add("common word")
+
+    for tag in entry.get("tags", []):
+        tags.add(normalize_jisho_tag(tag))
+
+    for tag in entry.get("jlpt", []):
+        tags.add(normalize_jisho_tag(tag))
+
+    return sorted(tags)
+
+
+def previous_tags_for_query(query):
+    previous_tags = set()
+
+    for q in SEARCH_QUERIES:
+        if q == query:
+            break
+        previous_tags.update(QUERY_TAGS.get(q, set()))
+
+    return previous_tags
+
+
+def get_word_and_reading(entry):
+    japanese_forms = entry.get("japanese", [])
+
+    for form in japanese_forms:
+        word = form.get("word")
+        reading = form.get("reading")
+
+        if word and reading:
+            return word, reading
+
+    if japanese_forms:
+        form = japanese_forms[0]
+        word = form.get("word") or form.get("reading") or ""
+        reading = form.get("reading") or word
+        return word, reading
+
+    return "", ""
+
+
+def get_english(entry):
+    definitions = []
+
+    for sense in entry.get("senses", []):
+        english_defs = sense.get("english_definitions", [])
+        if english_defs:
+            definitions.append("; ".join(english_defs))
+
+        if len(definitions) >= 2:
+            break
+
+    return " / ".join(definitions)
+
+
+def get_audio(entry):
+    for form in entry.get("japanese", []):
+        for audio in form.get("audio", []):
+            uri = audio.get("uri")
+            if uri:
+                return uri
+
+    return ""
+
+
+def ensure_output_file_exists(filename=OUTPUT_FILE):
+    if not Path(filename).exists():
+        with open(filename, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(HEADERS)
+
+
+def append_entries_to_csv(entries, filename=OUTPUT_FILE):
+    with open(filename, "a", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+
+        for e in entries:
+            writer.writerow([
+                e["word"],
+                e["furigana"],
+                e["reading"],
+                e["english"],
+                e["audio"],
+                e["expression"],
+                e["sentence_kana"],
+                e["sentence_english"],
+                e["pos"],
+                e["notes"],
+            ])
+
+
+def extract_page(query, page):
+    page_results = []
+
+    url = "https://jisho.org/api/v1/search/words"
+    params = {
+        "keyword": query,
+        "page": page,
+    }
+
+    print(f"Fetching {query}, page {page}")
+
+    response = requests.get(url, params=params, timeout=20)
+
+    if response.status_code != 200:
+        print(f"HTTP {response.status_code}, stopping query.")
+        return page_results, False
+
+    data = response.json().get("data", [])
+
+    if not data:
+        print(f"No entries on page {page}. Done with {query}.")
+        return page_results, False
+
+    skip_tags = previous_tags_for_query(query) if SKIP_PREVIOUS_TAGS else set()
+
+    for entry in data:
+        tags = get_tags(entry)
+        tag_set = set(tags)
+
+        if not any(t in VALID_TAGS for t in tags):
+            continue
+
+        if SKIP_PREVIOUS_TAGS and tag_set & skip_tags:
+            continue
+
+        word, reading = get_word_and_reading(entry)
+        english = get_english(entry)
+        audio_url = get_audio(entry)
+
+        if not word or not reading:
+            continue
+
+        page_results.append({
+            "word": word,
+            "furigana": "",
+            "reading": reading,
+            "english": english,
+            "audio": audio_url,
+            "expression": word,
+            "sentence_kana": "",
+            "sentence_english": "",
+            "pos": "; ".join(tags),
+            "notes": "",
+        })
+
+    return page_results, True
+
+
+def main():
+    ensure_output_file_exists()
+
+    existing_deck_keys = load_existing_deck_keys()
+    seen_scraped_keys = load_output_keys()
+
+    skipped_existing_deck_dupes = 0
+    skipped_output_dupes = 0
+    total_written = 0
+
+    resume_query, resume_page = load_progress()
+
+    if resume_query not in SEARCH_QUERIES:
+        print(f"WARNING: Progress query {resume_query} not found. Starting at {START_AT_QUERY}.")
+        resume_query = START_AT_QUERY
+        resume_page = 1
+
+    start_query_index = SEARCH_QUERIES.index(resume_query)
+
+    try:
+        for query_index in range(start_query_index, len(SEARCH_QUERIES)):
+            query = SEARCH_QUERIES[query_index]
+
+            if query == resume_query:
+                page = resume_page
+            else:
+                page = 1
+
+            while True:
+                got, has_more = extract_page(query, page)
+
+                if not has_more:
+                    next_query_index = query_index + 1
+
+                    if next_query_index < len(SEARCH_QUERIES):
+                        save_progress(SEARCH_QUERIES[next_query_index], 1)
+                    else:
+                        save_progress("DONE", 1)
+
+                    break
+
+                clean_page_entries = []
+
+                for e in got:
+                    keys = make_dupe_keys(e["word"], e["reading"])
+
+                    if keys & existing_deck_keys:
+                        skipped_existing_deck_dupes += 1
+                        continue
+
+                    if keys & seen_scraped_keys:
+                        skipped_output_dupes += 1
+                        continue
+
+                    seen_scraped_keys.update(keys)
+                    clean_page_entries.append(e)
+
+                append_entries_to_csv(clean_page_entries)
+                total_written += len(clean_page_entries)
+
+                print(
+                    f"{query} page {page}: "
+                    f"{len(got)} entries after tag filtering, "
+                    f"{len(clean_page_entries)} written"
+                )
+
+                page += 1
+                save_progress(query, page)
+
+                time.sleep(0.75)
+
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        print("Progress has been saved.")
+        print("Run the script again to resume.")
+
+    print("\nDone or safely stopped.")
+    print(f"New entries written this run: {total_written}")
+    print(f"Skipped existing-deck duplicates this run: {skipped_existing_deck_dupes}")
+    print(f"Skipped output/scraped duplicates this run: {skipped_output_dupes}")
+    print(f"Output file: {OUTPUT_FILE}")
+    print(f"Progress file: {PROGRESS_FILE}")
+
+
+if __name__ == "__main__":
+    main()
+```
+```
